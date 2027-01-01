@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"strconv"
 	"strings"
 
 	"os"
@@ -49,15 +48,37 @@ func SendUDPQuery(server string, m *dns.Msg) (*dns.Msg, error) {
 	return answer, nil
 }
 
-func endpointFromSVCB(svcb *dns.SVCB) (*url.URL, error) {
-	if !dns.IsFqdn(svcb.Target) {
-		return nil, fmt.Errorf("findDOHEndpoint: Expected SVCB target to be FQDN but got %q", svcb.Target)
+func validSVCBName(name string) bool {
+	if !dns.IsFqdn(name) {
+		return false
 	}
-	host := svcb.Target[:len(svcb.Target)-1]
+	if _, ok := dns.IsDomainName(name); !ok {
+		return false
+	}
+	for _, label := range strings.Split(strings.TrimSuffix(name, "."), ".") {
+		if label == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func endpointFromSVCB(svcb *dns.SVCB, owner string) (*url.URL, error) {
+	target := svcb.Target
+	if target == "." {
+		target = owner
+	}
+	if !validSVCBName(target) {
+		return nil, fmt.Errorf("findDOHEndpoint: invalid SVCB target %q", target)
+	}
+	host := strings.TrimSuffix(target, ".")
+	parsedHost, err := url.Parse("//" + host)
+	if net.ParseIP(host) != nil || err != nil || parsedHost.Host != host || parsedHost.Hostname() != host || parsedHost.Port() != "" || parsedHost.User != nil {
+		return nil, fmt.Errorf("findDOHEndpoint: invalid SVCB target %q", target)
+	}
 
 	var alpn *dns.SVCBAlpn
 	var dohPath *dns.SVCBDoHPath
-	var port *dns.SVCBPort
 
 	for _, v := range svcb.Value {
 		switch tv := v.(type) {
@@ -66,7 +87,9 @@ func endpointFromSVCB(svcb *dns.SVCB) (*url.URL, error) {
 		case *dns.SVCBDoHPath:
 			dohPath = tv
 		case *dns.SVCBPort:
-			port = tv
+			if tv.Port != 443 {
+				return nil, fmt.Errorf("findDOHEndpoint: unsupported SVCB port %d", tv.Port)
+			}
 		default:
 			fmt.Fprintf(os.Stderr, "findDOHEndpoint: unexpected keyValue pair type: %T\n", tv)
 		}
@@ -102,11 +125,62 @@ func endpointFromSVCB(svcb *dns.SVCB) (*url.URL, error) {
 	var u url.URL
 	u.Scheme = "https"
 	u.Host = host
-	if port != nil {
-		u.Host = net.JoinHostPort(host, strconv.Itoa(int(port.Port)))
-	}
 	u.Path = strings.Replace(dohPath.Template, placeholder, "", -1)
 	return &u, nil
+}
+
+func endpointFromSVCBRecords(owner string, records []dns.RR) (*url.URL, error) {
+	seen := make(map[string]struct{})
+	for hop := 0; hop <= len(records); hop++ {
+		key := strings.ToLower(owner)
+		if _, ok := seen[key]; ok {
+			return nil, fmt.Errorf("findDOHEndpoint: CNAME loop at %s", owner)
+		}
+		seen[key] = struct{}{}
+
+		alias := ""
+		for _, record := range records {
+			cname, ok := record.(*dns.CNAME)
+			if ok && strings.EqualFold(dns.Fqdn(cname.Hdr.Name), owner) {
+				alias = dns.Fqdn(cname.Target)
+				break
+			}
+		}
+		if alias != "" {
+			if !validSVCBName(alias) {
+				return nil, fmt.Errorf("findDOHEndpoint: invalid CNAME target %q", alias)
+			}
+			owner = alias
+			continue
+		}
+
+		var best *url.URL
+		var bestPriority uint16
+		var lastErr error
+		for _, record := range records {
+			svcb, ok := record.(*dns.SVCB)
+			if !ok || !strings.EqualFold(dns.Fqdn(svcb.Hdr.Name), owner) {
+				continue
+			}
+			endpoint, err := endpointFromSVCB(svcb, owner)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if best == nil || svcb.Priority < bestPriority {
+				best = endpoint
+				bestPriority = svcb.Priority
+			}
+		}
+		if best != nil {
+			return best, nil
+		}
+		if lastErr != nil {
+			return nil, fmt.Errorf("findDOHEndpoint: no supported SVCB record for %s: %w", owner, lastErr)
+		}
+		return nil, fmt.Errorf("findDOHEndpoint: no supported SVCB records for %s", owner)
+	}
+	return nil, fmt.Errorf("findDOHEndpoint: CNAME chain is too long")
 }
 
 func FindDOHEndpoint(name string) (*url.URL, error) {
@@ -126,12 +200,5 @@ func FindDOHEndpoint(name string) (*url.URL, error) {
 		return nil, fmt.Errorf("findDOHEndpoint: no answer section for %s", lookup)
 	}
 
-	// TODO deal with more than one SVCB "_dns." + name in RRSet
-	first := answer.Answer[0]
-	svcb, ok := first.(*dns.SVCB)
-	if !ok {
-		return nil, fmt.Errorf("findDOHEndpoint: unable to cast %T answer for %s to SVCB", first, lookup)
-	}
-
-	return endpointFromSVCB(svcb)
+	return endpointFromSVCBRecords(lookup, answer.Answer)
 }
