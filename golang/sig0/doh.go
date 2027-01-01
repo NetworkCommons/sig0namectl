@@ -2,7 +2,9 @@ package sig0
 
 import (
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"os"
@@ -47,30 +49,7 @@ func SendUDPQuery(server string, m *dns.Msg) (*dns.Msg, error) {
 	return answer, nil
 }
 
-func FindDOHEndpoint(name string) (*url.URL, error) {
-	lookup := dns.Fqdn("_dns." + name)
-
-	svcbQry, err := QueryWithType(lookup, dns.TypeSVCB)
-	if err != nil {
-		return nil, fmt.Errorf("findDOHEndpoint: failed to construct query for %s: %w", lookup, err)
-	}
-
-	answer, err := SendDOHQuery(DefaultDOHResolver, svcbQry)
-	if err != nil {
-		return nil, fmt.Errorf("findDOHEndpoint: no answer for svcb query for %s: %w", lookup, err)
-	}
-	if len(answer.Answer) < 1 {
-		spew.Dump(answer)
-		return nil, fmt.Errorf("findDOHEndpoint: no answer section for %s", lookup)
-	}
-
-	// TODO deal with more than one SVCB "_dns." + name in RRSet
-	first := answer.Answer[0]
-	svcb, ok := first.(*dns.SVCB)
-	if !ok {
-		return nil, fmt.Errorf("findDOHEndpoint: unable to cast %T answer for %s to SVCB", first, lookup)
-	}
-
+func endpointFromSVCB(svcb *dns.SVCB) (*url.URL, error) {
 	if !dns.IsFqdn(svcb.Target) {
 		return nil, fmt.Errorf("findDOHEndpoint: Expected SVCB target to be FQDN but got %q", svcb.Target)
 	}
@@ -78,6 +57,7 @@ func FindDOHEndpoint(name string) (*url.URL, error) {
 
 	var alpn *dns.SVCBAlpn
 	var dohPath *dns.SVCBDoHPath
+	var port *dns.SVCBPort
 
 	for _, v := range svcb.Value {
 		switch tv := v.(type) {
@@ -85,6 +65,8 @@ func FindDOHEndpoint(name string) (*url.URL, error) {
 			alpn = tv
 		case *dns.SVCBDoHPath:
 			dohPath = tv
+		case *dns.SVCBPort:
+			port = tv
 		default:
 			fmt.Fprintf(os.Stderr, "findDOHEndpoint: unexpected keyValue pair type: %T\n", tv)
 		}
@@ -120,6 +102,36 @@ func FindDOHEndpoint(name string) (*url.URL, error) {
 	var u url.URL
 	u.Scheme = "https"
 	u.Host = host
+	if port != nil {
+		u.Host = net.JoinHostPort(host, strconv.Itoa(int(port.Port)))
+	}
 	u.Path = strings.Replace(dohPath.Template, placeholder, "", -1)
 	return &u, nil
+}
+
+func FindDOHEndpoint(name string) (*url.URL, error) {
+	lookup := dns.Fqdn("_dns." + name)
+
+	svcbQry, err := QueryWithType(lookup, dns.TypeSVCB)
+	if err != nil {
+		return nil, fmt.Errorf("findDOHEndpoint: failed to construct query for %s: %w", lookup, err)
+	}
+
+	answer, err := SendDOHQuery(DefaultDOHResolver, svcbQry)
+	if err != nil {
+		return nil, fmt.Errorf("findDOHEndpoint: no answer for svcb query for %s: %w", lookup, err)
+	}
+	if len(answer.Answer) < 1 {
+		spew.Dump(answer)
+		return nil, fmt.Errorf("findDOHEndpoint: no answer section for %s", lookup)
+	}
+
+	// TODO deal with more than one SVCB "_dns." + name in RRSet
+	first := answer.Answer[0]
+	svcb, ok := first.(*dns.SVCB)
+	if !ok {
+		return nil, fmt.Errorf("findDOHEndpoint: unable to cast %T answer for %s to SVCB", first, lookup)
+	}
+
+	return endpointFromSVCB(svcb)
 }
