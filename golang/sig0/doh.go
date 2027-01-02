@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"os"
@@ -79,6 +80,7 @@ func endpointFromSVCB(svcb *dns.SVCB, owner string) (*url.URL, error) {
 
 	var alpn *dns.SVCBAlpn
 	var dohPath *dns.SVCBDoHPath
+	port := uint16(443)
 
 	for _, v := range svcb.Value {
 		switch tv := v.(type) {
@@ -87,9 +89,7 @@ func endpointFromSVCB(svcb *dns.SVCB, owner string) (*url.URL, error) {
 		case *dns.SVCBDoHPath:
 			dohPath = tv
 		case *dns.SVCBPort:
-			if tv.Port != 443 {
-				return nil, fmt.Errorf("findDOHEndpoint: unsupported SVCB port %d", tv.Port)
-			}
+			port = tv.Port
 		default:
 			fmt.Fprintf(os.Stderr, "findDOHEndpoint: unexpected keyValue pair type: %T\n", tv)
 		}
@@ -125,6 +125,9 @@ func endpointFromSVCB(svcb *dns.SVCB, owner string) (*url.URL, error) {
 	var u url.URL
 	u.Scheme = "https"
 	u.Host = host
+	if port != 443 {
+		u.Host = net.JoinHostPort(host, strconv.Itoa(int(port)))
+	}
 	u.Path = strings.Replace(dohPath.Template, placeholder, "", -1)
 	return &u, nil
 }

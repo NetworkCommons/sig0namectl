@@ -15,8 +15,8 @@ func TestFindDOHEndpoint(t *testing.T) {
 	require.Equal(t, want, endpoint.String())
 }
 
-func TestEndpointFromSVCBRecordsSkipsUnsupportedPort(t *testing.T) {
-	unsupported := &dns.SVCB{
+func TestEndpointFromSVCBRecordsHonorsHigherPriorityNonDefaultPort(t *testing.T) {
+	preferred := &dns.SVCB{
 		Hdr:      dns.RR_Header{Name: "_dns.example.org.", Rrtype: dns.TypeSVCB, Class: dns.ClassINET},
 		Priority: 1,
 		Target:   "doh.example.org.",
@@ -37,9 +37,9 @@ func TestEndpointFromSVCBRecordsSkipsUnsupportedPort(t *testing.T) {
 		},
 	}
 
-	endpoint, err := endpointFromSVCBRecords("_dns.example.org.", []dns.RR{unsupported, supported})
+	endpoint, err := endpointFromSVCBRecords("_dns.example.org.", []dns.RR{preferred, supported})
 	require.NoError(t, err)
-	require.Equal(t, "https://doh.example.net/dns-query", endpoint.String())
+	require.Equal(t, "https://doh.example.org:8443/dns-query", endpoint.String())
 }
 
 func TestEndpointFromSVCBRecordsSkipsNonSVCBRecord(t *testing.T) {
@@ -170,7 +170,7 @@ func TestEndpointFromSVCBPortHandling(t *testing.T) {
 	}{
 		{"without port", nil, "https://doh.example.org/dns-query", ""},
 		{"443", &dns.SVCBPort{Port: 443}, "https://doh.example.org/dns-query", ""},
-		{"non-default port", &dns.SVCBPort{Port: 8443}, "", "findDOHEndpoint: unsupported SVCB port 8443"},
+		{"non-default port", &dns.SVCBPort{Port: 8443}, "https://doh.example.org:8443/dns-query", ""},
 	}
 
 	for _, tt := range tests {
